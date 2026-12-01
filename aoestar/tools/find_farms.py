@@ -254,6 +254,131 @@ def forever_farms(known_maps, min_mobs):
     return farms
 
 
+# --- The video's spots ---------------------------------------------------------
+#
+# aoestar/video/spots.json lists the farms the video recommends, by zone and
+# the reference data's mob names. Each is placed here: its mobs' spawns are
+# clustered into camps and the camp nearest the named place is taken. The
+# other faction's NPCs count as mobs for one side (Hillsbrad's farmers are
+# Horde work), never for both.
+
+VIDEO_RADIUS = 45.0     # yards: a mage gathers a wider pull than the scan's packs
+VIDEO_MIN_MOBS = 4
+
+
+def video_spots(npcs, spawnz, frames, zones, quests, quests_by_mob, forever):
+    path = os.path.join(ROOT, "aoestar", "video", "spots.json")
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8") as f:
+        spots = json.load(f)["spots"]
+    zone_id = {z["name"]: k for k, z in zones.items() if z.get("type") == 3}
+    by_name = defaultdict(list)
+    for k, n in npcs.items():
+        by_name[n["name"].lower()].append(k)
+    out = []
+    for sp in spots:
+        entry = {k: sp[k] for k in ("id", "side", "levels", "zone", "priority", "place", "tip", "video") if k in sp}
+        entry["farms"] = []
+        want = {m.lower() for m in sp.get("mobs", [])}
+        if sp.get("unplaced") or not want:
+            entry["unplaced"] = sp.get("unplaced") or "no mobs named"
+            out.append(entry)
+            continue
+        if sp["zone"] not in zone_id:
+            # Forever's new zones: the packs from Polestar's guide spots.
+            camps = [f for f in forever if f["zone"] == sp["zone"]
+                     and any(m["name"].lower() in want for m in f["mobs"])]
+            camps.sort(key=lambda f: -max(m["count"] for m in f["mobs"] if m["name"].lower() in want))
+            for f in camps[: sp.get("spots", 1)]:
+                mobs = [dict(m, hostileTo=sp["side"]) for m in f["mobs"] if m["name"].lower() in want]
+                lv = [x for m in mobs for x in m["level"]]
+                entry["farms"].append(dict(f, mobs=mobs, packSize=max(m["count"] for m in mobs),
+                                           mobLevels=[min(lv), max(lv)],
+                                           quests=[q for q in f["quests"]
+                                                   if all(o["kind"] != "kill" or o["name"].lower() in want
+                                                          for o in q["objectives"])]))
+            if not entry["farms"]:
+                entry["unplaced"] = "no pack of these mobs in Polestar's guide spots"
+            out.append(entry)
+            continue
+        map_id = zone_id[sp["zone"]]
+        fr = frames.get(map_id)
+        ids, missing = [], []
+        for name in sp["mobs"]:
+            found = [k for k in by_name.get(name.lower(), []) if map_id in npcs[k]["spawns"]]
+            (ids.extend(found) if found else missing.append(name))
+        hostile = {}
+        for k in ids:
+            fac = npcs[k].get("faction")
+            side = "both" if fac is None else "Horde" if fac == "A" else "Alliance" if fac == "H" else None
+            if side and (sp["side"] == "both" or side in ("both", sp["side"])):
+                hostile[int(k)] = side
+        pts = []
+        for k in hostile:
+            for cont, x, y, _z, respawn in spawnz.get(str(k), []):
+                if cont != fr["c"]:
+                    continue
+                px = (fr["left"] - y) / (fr["left"] - fr["right"]) * 100
+                py = (fr["top"] - x) / (fr["top"] - fr["bottom"]) * 100
+                if 0 <= px <= 100 and 0 <= py <= 100:
+                    pts.append((x, y, px, py, k, respawn))
+        r2 = VIDEO_RADIUS ** 2
+        cands = []
+        for i, (x, y, *_rest) in enumerate(pts):
+            members = [j for j, p in enumerate(pts) if (p[0] - x) ** 2 + (p[1] - y) ** 2 <= r2]
+            spots_n = len({(round(pts[j][0] / 2), round(pts[j][1] / 2)) for j in members})
+            if spots_n >= VIDEO_MIN_MOBS:
+                cands.append((spots_n, i, members))
+        if cands:
+            best_n = max(c[0] for c in cands)
+            good = [c for c in cands if c[0] >= max(VIDEO_MIN_MOBS, best_n * 0.5)]
+            near = sp.get("near")
+            if near:
+                good.sort(key=lambda c: (pts[c[1]][2] - near[0]) ** 2 + (pts[c[1]][3] - near[1]) ** 2)
+            else:
+                good.sort(key=lambda c: -c[0])
+            chosen = []
+            for c in good:
+                x, y = pts[c[1]][:2]
+                if all((pts[o[1]][0] - x) ** 2 + (pts[o[1]][1] - y) ** 2 >= 120 ** 2 for o in chosen):
+                    chosen.append(c)
+                if len(chosen) >= sp.get("spots", 1):
+                    break
+            for count, _i, members in chosen:
+                per = defaultdict(set)
+                for j in members:
+                    per[pts[j][4]].add((round(pts[j][0] / 2), round(pts[j][1] / 2)))
+                mob_list = sorted(per, key=lambda k: -len(per[k]))
+                lv = [npcs[str(k)]["level"] for k in mob_list] + \
+                     [npcs[str(k)].get("levelMax", npcs[str(k)]["level"]) for k in mob_list]
+                qids = sorted(q for q in {q for k in mob_list for q in quests_by_mob.get(k, ())}
+                              if str(q) in quests and not quests[str(q)]["title"].startswith("<")
+                              and min(lv) - QUEST_LEVEL_SLACK <= (quests[str(q)]["level"] or -99) <= max(lv) + QUEST_LEVEL_SLACK)
+                resp = sorted(pts[j][5] for j in members)
+                entry["farms"].append({
+                    "zone": sp["zone"], "map": int(map_id),
+                    "x": round(sum(pts[j][2] for j in members) / len(members), 1),
+                    "y": round(sum(pts[j][3] for j in members) / len(members), 1),
+                    "frame": "era", "mobLevels": [min(lv), max(lv)],
+                    "playerLevels": list(sp["levels"]), "packSize": count,
+                    "respawnSeconds": round(resp[len(resp) // 2]),
+                    "mobs": [{"id": k, "name": npcs[str(k)]["name"], "count": len(per[k]),
+                              "level": [npcs[str(k)]["level"], npcs[str(k)].get("levelMax", npcs[str(k)]["level"])],
+                              "hostileTo": hostile[k]} for k in mob_list],
+                    "quests": [{"id": q, "title": quests[str(q)]["title"], "level": quests[str(q)]["level"],
+                                "minLevel": quests[str(q)]["minLevel"], "side": quest_side(quests[str(q)], npcs)}
+                               for q in qids],
+                    "source": "video",
+                })
+        if missing:
+            entry["missingMobs"] = missing
+        if not entry["farms"]:
+            entry["unplaced"] = ("no mob of these names in " + sp["zone"]) if not hostile else "no camp of 4 or more"
+        out.append(entry)
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--radius", type=float, default=35.0,
@@ -405,7 +530,9 @@ def main():
             "source": "data",
         })
 
-    farms.extend(forever_farms({str(k) for k in frames}, args.min_mobs))
+    forever = forever_farms({str(k) for k in frames}, args.min_mobs)
+    farms.extend(forever)
+    video = video_spots(npcs, spawnz, frames, zones, quests, quests_by_mob, forever)
     farms.sort(key=lambda f: (f["mobLevels"][0], -f["packSize"]))
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
     meta = load("meta.json")
@@ -422,6 +549,7 @@ def main():
             "settings": {"radius": args.radius, "spacing": args.spacing, "minMobs": args.min_mobs,
                          "levelSpread": args.level_spread},
             "farms": farms,
+            "video": video,
         }, f, indent=1, ensure_ascii=False)
         f.write("\n")
 
@@ -431,7 +559,13 @@ def main():
             print(f'{fm["mobLevels"][0]:>2}-{fm["mobLevels"][1]:<2} {fm["packSize"]:>3} mobs '
                   f'{fm["respawnSeconds"] or 0:>4}s  {fm["zone"]} {fm["x"]},{fm["y"]}  [{names}]  '
                   f'quests: {len(fm["quests"])}')
-    print(f"{len(farms)} farms written to {os.path.relpath(args.out, ROOT)}", file=sys.stderr)
+    placed = sum(1 for v in video if v["farms"])
+    print(f"{len(farms)} farms and {placed} of {len(video)} video spots written to "
+          f"{os.path.relpath(args.out, ROOT)}", file=sys.stderr)
+    for v in video:
+        if v.get("unplaced") or v.get("missingMobs"):
+            print(f'video spot {v["id"]}: {v.get("unplaced") or ""} {("missing mobs: " + ", ".join(v["missingMobs"])) if v.get("missingMobs") else ""}',
+                  file=sys.stderr)
 
 
 if __name__ == "__main__":

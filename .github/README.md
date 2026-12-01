@@ -11,19 +11,24 @@ Everything else (the arrow, the guide window, every Polestar guide) is Polestar'
 
 ## What the guide does
 
-- **Picks a farm for every level.** Each step is a tight pack: 8 or more non-elite, non-rare mobs within
+- **Follows Treymanblok's AOE mage video.** From level 13 the route uses the spots recommended in
+  [The ULTIMATE AOE Mage Leveling Guide 1-60! – WoW Forever](https://youtu.be/xXbuaMev_dk), at the
+  video's level ranges and with its best picks first. Its other spots for the same levels are shown as
+  alternatives. Each camp is matched to real mobs in Polestar's data, which supplies the coordinates
+  ([aoestar/video/spots.json](../aoestar/video/spots.json)). The video's prep, pulling advice,
+  rotations and talent plan are notes on the steps where they apply, with a Frost respec stop at 26.
+- **Picks a farm for every other level.** Each step is a tight pack: 8 or more non-elite, non-rare mobs within
   pulling range, all about the same level, 1 to 4 levels under you. Faster respawns and bigger packs
   score higher. Staying in the same zone counts in a farm's favour, and the other faction's home zones
   are left out. You farm each pack until its lowest mob is about to turn gray, then move on.
 - **Suggests the quests that sync.** When every objective of a nearby quest is done on that pack's mobs,
   the step offers it (optional). A hand-in step appears once the quest is complete.
-- **Says when to go to dungeons.** Opt-in stops for each dungeon at its level, from Ragefire Chasm and
-  The Hall of Thanes up to Scholomance. Polestar asks whether you want to run it; skip it and the route
+- **Says when to go to dungeons.** The video's low dungeons together at 20 (with its staff goals), then each other dungeon at its level, up to
+  Scholomance. Polestar asks whether you want to run it; skip it and the route
   carries on farming.
-- **Covers Forever's new zones.** Riverglades, Shen'dralas and Mount Hyjal packs come from the spawn
-  spots in Polestar's own guides for those zones.
-- **Mage pulls in the tips.** Under 20: Frost Nova and Arcane Explosion. From 20: Blizzard kiting.
-  From 26: Cone of Cold too.
+- **Knows Forever's new zones.** The video's Riverglades spots are placed from the spawn spots in
+  Polestar's own guides for that zone. Packs in Shen'dralas and Mount Hyjal come from the same source
+  and are used for any level the video leaves open.
 
 The whole route, level by level, is in [aoestar/ROUTES.md](../aoestar/ROUTES.md).
 
