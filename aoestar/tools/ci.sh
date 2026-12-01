@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
-# AOEStar: rebuild and check the AOE guides against this checkout's Polestar.
+# AOEStar: rebuild and check the AOE guides against a Polestar checkout.
 #
-#   aoestar/tools/ci.sh            # build forge, fetch data, regenerate, lint, playtest
-#   SKIP_FORGE_BUILD=1 aoestar/tools/ci.sh   # forge already on PATH
-#   SKIP_DATA=1 aoestar/tools/ci.sh          # data/forever and data/sources already there
+#   tools/ci.sh                    # build forge, fetch data, regenerate, lint, playtest
+#   SKIP_FORGE_BUILD=1 tools/ci.sh # forge already on PATH
+#   SKIP_DATA=1 tools/ci.sh        # data/forever and data/sources already there
 #
-# Needs Node 24+, Lua 5.1, Rust (cargo), Python 3. Run from the checkout root.
+# Polestar is POLESTAR_ROOT, else the folder above this pack (AOEStar inside
+# a Polestar fork). Needs Node 24+, Lua 5.1, Rust (cargo), Python 3.
 set -euo pipefail
 
-root="$(cd "$(dirname "$0")/../.." && pwd)"
+pack="$(cd "$(dirname "$0")/.." && pwd)"
+root="$(cd "${POLESTAR_ROOT:-$pack/..}" && pwd)"
+export POLESTAR_ROOT="$root"
+[ -f "$root/tools/polestar.js" ] || { echo "no Polestar checkout at $root: set POLESTAR_ROOT"; exit 1; }
 cd "$root"
 
 if [ -z "${SKIP_FORGE_BUILD:-}" ]; then
@@ -23,20 +27,20 @@ if [ -z "${SKIP_DATA:-}" ]; then
   # The public data pack (forge data fetch), then the reference data from it,
   # offline: the pack holds every source the build needs.
   forge data fetch
-  pack="${POLESTAR_DATA_PACK:-${XDG_DATA_HOME:-$HOME/.local/share}/polestar/data-pack}"
-  forge data build --offline --accept --sources "$pack/data/sources"
+  datapack="${POLESTAR_DATA_PACK:-${XDG_DATA_HOME:-$HOME/.local/share}/polestar/data-pack}"
+  forge data build --offline --accept --sources "$datapack/data/sources"
   # The compiler reads the game's instance maps from data/sources (a dungeon
   # step's map id); the public pack holds them.
-  [ -e data/sources ] || ln -s "$pack/data/sources" data/sources
+  [ -e data/sources ] || ln -s "$datapack/data/sources" data/sources
   echo "::endgroup::"
 fi
 
 echo "::group::Regenerate farms and guides"
-python3 -I aoestar/tools/find_farms.py
-python3 -I aoestar/tools/build_guides.py
+python3 -I "$pack/tools/find_farms.py"
+python3 -I "$pack/tools/build_guides.py"
 echo "::endgroup::"
 
-cd aoestar
+cd "$pack"
 echo "::group::Lint"
 lintjson="$(mktemp)"
 forge guide lint --format json > "$lintjson" || true
@@ -63,7 +67,7 @@ forge guide compile
 # name must be one the game's instance tables know.
 if grep -ohE 'k = "dungeon", name = "[^"]+"[^}]*' dist/*/Guides.lua | grep -v 'map =' | grep -q .; then
   grep -ohE 'k = "dungeon", name = "[^"]+"[^}]*' dist/*/Guides.lua | grep -v 'map =' | sort -u
-  echo "::error::dungeon names above have no instance map: fix DUNGEONS in aoestar/tools/build_guides.py"
+  echo "::error::dungeon names above have no instance map: fix DUNGEONS in tools/build_guides.py"
   exit 1
 fi
 echo "::endgroup::"
