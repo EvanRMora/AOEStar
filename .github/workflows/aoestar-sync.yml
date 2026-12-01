@@ -1,0 +1,198 @@
+# AOEStar: keep up with Polestar every day.
+#
+# 1. Merges Polestar's latest release branch (fitzforge/polestar main) into
+#    this fork's main. On a merge conflict it stops and opens an issue.
+# 2. Rebuilds the AOE farms and guides from the merged Polestar's data, then
+#    lints and playtests them. A failure opens an issue and nothing is pushed.
+# 3. Pushes the result and, when anything changed, publishes a release with
+#    the AOEStar addon and a bundle of Polestar + AOEStar.
+# 4. Keeps Polestar's own workflows (Discord bots, CurseForge releases, issue
+#    bots) switched off in this fork; only aoestar-* workflows run here.
+#
+# Pushing a merge that touches .github/workflows needs a token with the
+# "workflow" scope: add one as the repository secret AOESTAR_SYNC_TOKEN
+# (fine-grained: Contents and Workflows read/write on this repository).
+# Without it the job uses GITHUB_TOKEN and opens an issue when GitHub refuses.
+
+name: AOEStar sync
+
+on:
+  schedule:
+    - cron: "37 7 * * *" # daily, 07:37 UTC
+  workflow_dispatch:
+    inputs:
+      force_release:
+        description: Publish a release even when nothing changed
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+  actions: write
+
+concurrency:
+  group: aoestar-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_URL: https://github.com/fitzforge/polestar.git
+  UPSTREAM_BRANCH: main
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.AOESTAR_SYNC_TOKEN || github.token }}
+
+      - name: Switch off Polestar's own workflows in this fork
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/workflows" \
+            --jq '.workflows[] | select(.state == "active") | select(.path | test("^\\.github/workflows/aoestar-") | not) | "\(.id) \(.path)"' |
+          while read -r id path; do
+            echo "disabling $path"
+            gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/$id/disable" || echo "::warning::could not disable $path"
+          done
+
+      - name: Merge Polestar
+        id: merge
+        run: |
+          git config user.name "aoestar-sync[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "$UPSTREAM_URL" 2>/dev/null || git remote set-url upstream "$UPSTREAM_URL"
+          git fetch --no-tags upstream "$UPSTREAM_BRANCH"
+          upstream_sha=$(git rev-parse FETCH_HEAD)
+          echo "upstream_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor "$upstream_sha" HEAD; then
+            echo "Already up to date with Polestar ${upstream_sha:0:9}."
+            echo "merged=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git merge --no-edit -m "Merge Polestar ${upstream_sha:0:9} into AOEStar" "$upstream_sha"; then
+            echo "merged=true" >> "$GITHUB_OUTPUT"
+          else
+            git diff --name-only --diff-filter=U > "$RUNNER_TEMP/conflicts.txt"
+            git merge --abort
+            echo "conflict=true" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install Lua 5.1
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq lua5.1
+
+      - name: Cache forge build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Rebuild and check the AOE guides
+        run: bash aoestar/tools/ci.sh
+
+      - name: Commit regenerated guides
+        id: commit
+        run: |
+          if [ -n "$(git status --porcelain -- aoestar)" ] || [ "${{ steps.merge.outputs.merged }}" = "true" ] || [ "${{ inputs.force_release }}" = "true" ]; then
+            version="$(date -u +%Y.%-m.%-d).${GITHUB_RUN_NUMBER}"
+            python3 -I - "$version" <<'PY'
+          import json, sys
+          p = "aoestar/pack.json"
+          d = json.load(open(p))
+          d["version"] = sys.argv[1]
+          open(p, "w").write(json.dumps(d, indent="\t", ensure_ascii=False) + "\n")
+          PY
+            git add aoestar
+            polestar=$(python3 -I -c 'import json;print(json.load(open("package.json"))["version"])')
+            git commit -q -m "AOEStar $version: guides rebuilt on Polestar $polestar" || true
+            echo "release=true" >> "$GITHUB_OUTPUT"
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+            echo "polestar=$polestar" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Push
+        id: push
+        run: |
+          if [ "$(git rev-parse HEAD)" = "$(git rev-parse "origin/${GITHUB_REF_NAME}")" ]; then
+            echo "Nothing to push."
+            exit 0
+          fi
+          if ! git push origin "HEAD:${GITHUB_REF_NAME}" 2> "$RUNNER_TEMP/push.log"; then
+            cat "$RUNNER_TEMP/push.log"
+            if grep -qi "workflow" "$RUNNER_TEMP/push.log"; then
+              echo "needs_token=true" >> "$GITHUB_OUTPUT"
+            fi
+            exit 1
+          fi
+
+      - name: Build release zips
+        if: steps.commit.outputs.release == 'true'
+        run: |
+          export PATH="$PWD/rust/target/release:$PATH"
+          (cd aoestar && forge release pack)
+          mkdir -p dist
+          cp aoestar/dist/*.zip dist/
+          polestar="${{ steps.commit.outputs.polestar }}"
+          # The bundle: Polestar's own release zip with the AOEStar addon added.
+          curl -fsSL -o "$RUNNER_TEMP/polestar.zip" \
+            "https://github.com/fitzforge/polestar/releases/download/v${polestar}/Polestar-${polestar}.zip"
+          mkdir -p "$RUNNER_TEMP/bundle"
+          (cd "$RUNNER_TEMP/bundle" && unzip -q "$RUNNER_TEMP/polestar.zip" && unzip -q -o "$GITHUB_WORKSPACE"/aoestar/dist/*.zip)
+          (cd "$RUNNER_TEMP/bundle" && zip -q -r "$GITHUB_WORKSPACE/dist/AOEStar-with-Polestar-${{ steps.commit.outputs.version }}.zip" .)
+          (cd dist && sha256sum *.zip > SHA256SUMS)
+          ls -la dist
+
+      - name: Publish release
+        if: steps.commit.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${{ steps.commit.outputs.version }}"
+          polestar="${{ steps.commit.outputs.polestar }}"
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          AOEStar $version, built on Polestar $polestar (upstream ${{ steps.merge.outputs.upstream_sha }}).
+
+          - **AOEStar-with-Polestar-$version.zip**: Polestar and AOEStar together. Unzip into \`Interface/AddOns\`.
+          - **PolestarPack_AOEStar-$version.zip**: only the AOEStar guides, for players who already have Polestar.
+
+          In game: open Polestar's guide menu, Community guides, AOEStar.
+          EOF
+          gh release create "aoestar-v$version" dist/* --target "$(git rev-parse HEAD)" \
+            --title "AOEStar $version (Polestar $polestar)" --notes-file "$RUNNER_TEMP/notes.md"
+
+      - name: Report a failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          if [ "${{ steps.merge.outputs.conflict }}" = "true" ]; then
+            title="AOEStar sync: merge conflict with Polestar"
+            body="Merging Polestar ${{ steps.merge.outputs.upstream_sha }} into main conflicts in:
+
+          $(sed 's/^/- /' "$RUNNER_TEMP/conflicts.txt")
+
+          Resolve it by hand: \`git fetch $UPSTREAM_URL $UPSTREAM_BRANCH && git merge FETCH_HEAD\`. Run: $run_url"
+          elif [ "${{ steps.push.outputs.needs_token }}" = "true" ]; then
+            title="AOEStar sync: add the AOESTAR_SYNC_TOKEN secret"
+            body="Polestar's update changes files under .github/workflows, and GitHub does not let the built-in token push those. Add a token with the workflow scope as the repository secret AOESTAR_SYNC_TOKEN (fine-grained: Contents and Workflows read/write on this repository), then run the AOEStar sync workflow again. Run: $run_url"
+          else
+            title="AOEStar sync failed"
+            body="The daily sync stopped (rebuild, lint, playtest or release). Nothing was pushed unless the log says so. Run: $run_url"
+          fi
+          existing=$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "Still failing: $run_url"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi
